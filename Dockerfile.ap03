@@ -1,0 +1,12 @@
+FROM python:3.14-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.cluster:app", "--no-access-log", "--no-proxy-headers", "--host", "127.0.0.1", "--port", "8000"]
