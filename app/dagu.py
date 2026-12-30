@@ -1,0 +1,235 @@
+"""Incident identity, pinned workflow and checklist, and verified business result."""
+
+from datetime import datetime, timezone
+import sqlite3
+import re
+from hashlib import sha256
+
+TITLES = {
+    "smarttag": "SmartTag funktioniert nicht",
+    "smarttag-fault": "SmartTag funktioniert nicht",
+    "smarttag-warning": "SmartTag meldet eine schwache Batterie",
+}
+
+
+class APIError(Exception):
+    pass
+
+
+class Incidents:
+    def __init__(self, runtime, db):
+        self.api = runtime.api
+        self.db = sqlite3.connect(db, check_same_thread=False)
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS incident (
+            id TEXT PRIMARY KEY, run TEXT UNIQUE NOT NULL, result TEXT, created TEXT NOT NULL)"""
+        )
+
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS revision (id TEXT PRIMARY KEY, digest TEXT NOT NULL, started INTEGER DEFAULT 0)"
+        )
+
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(revision)")}
+        if "workflow" not in columns:
+            with self.db:
+                self.db.execute(
+                    "ALTER TABLE revision ADD COLUMN workflow TEXT NOT NULL DEFAULT 'smarttag'"
+                )
+
+    def workflow(self, key):
+        row = self.db.execute(
+            "SELECT workflow FROM revision WHERE id=?", (key,)
+        ).fetchone()
+        if not row or row[0] not in TITLES:
+            raise APIError("Unbekannter Ablauf")
+        return row[0]
+
+    def keys(self):
+        return [
+            row[0]
+            for row in self.db.execute("SELECT id FROM incident ORDER BY rowid DESC")
+        ]
+
+    def exists(self, key):
+        return (
+            self.db.execute("SELECT 1 FROM incident WHERE id=?", (key,)).fetchone()
+            is not None
+        )
+
+    def create(self, key, revision="legacy", workflow="smarttag"):
+        if workflow not in TITLES:
+            raise ValueError("Unbekannter Ablauf")
+        run = "hd-" + key
+        with self.db:
+            new = self.db.execute(
+                "INSERT OR IGNORE INTO incident (id,run,result,created) VALUES (?,?,NULL,?)",
+                (key, run, datetime.now(timezone.utc).isoformat()),
+            ).rowcount
+            if new:
+                self.db.execute(
+                    "INSERT INTO revision (id,digest,workflow) VALUES (?,?,?)",
+                    (key, revision, workflow),
+                )
+        if not new:
+            if self.workflow(key) != workflow:
+                raise ValueError("Abweichender Ablauf")
+            if not self.db.execute(
+                "SELECT 1 FROM revision WHERE id=? AND started=0", (key,)
+            ).fetchone():
+                return run
+            # Recover a lost start response without blindly starting another run.
+            try:
+                self.api(f"dag-runs/{workflow}/{run}")
+                self.mark_started(key)
+                return run
+            except APIError as exc:
+                if exc.args != (404,):
+                    raise
+            if self.revision(key) != revision:
+                raise APIError("Checklistenstand geändert")
+        response = self.api(
+            f"dags/{workflow}/start", {"dagRunId": run, "params": "INCIDENT=" + key}
+        )
+        if response.get("dagRunId") != run:
+            raise APIError("Run-ID")
+        self.mark_started(key)
+        return run
+
+    def mark_started(self, key):
+        with self.db:
+            self.db.execute(
+                "UPDATE revision SET started=1 WHERE id=? AND started=0", (key,)
+            )
+
+    def revision(self, key):
+        row = self.db.execute(
+            "SELECT digest FROM revision WHERE id=?", (key,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def read(self, key):
+        run, created = self.db.execute(
+            "SELECT run,created FROM incident WHERE id=?", (key,)
+        ).fetchone()
+        workflow = self.workflow(key)
+        path = f"dag-runs/{workflow}/{run}"
+        d = self.api(path)["dagRunDetails"]
+        if (d["name"], d["dagRunId"], d["params"]) != (
+            workflow,
+            run,
+            "INCIDENT=" + key,
+        ):
+            raise APIError("Identität")
+        self.mark_started(key)
+        status = d["statusLabel"]
+        task = result = prompt = None
+        approval = False
+        child_id = ticket = None
+        if status == "waiting":
+            nodes = [n for n in d["nodes"] if n["statusLabel"] == "waiting"]
+            if (
+                workflow != "smarttag"
+                and len(nodes) == 1
+                and nodes[0]["step"]["id"] == "battery"
+            ):
+                refs = nodes[0].get("subRuns") or []
+                if len(refs) != 1 or refs[0].get("dagName") != "m-st-001":
+                    raise APIError("Unklare Maßnahme")
+                child_id = refs[0].get("dagRunId", "")
+                if not re.fullmatch(r"[a-zA-Z0-9_-]+", child_id):
+                    raise APIError("Kindlauf-ID")
+                child = self.api(f"{path}/sub-dag-runs/{child_id}")["dagRunDetails"]
+                expected = dict(
+                    name="m-st-001",
+                    dagRunId=child_id,
+                    parentDAGRunId=run,
+                    parentDAGRunName=workflow,
+                    rootDAGRunId=run,
+                    rootDAGRunName=workflow,
+                )
+                if any(child.get(k) != v for k, v in expected.items()):
+                    raise APIError("Falscher Kindlauf")
+                gates = [
+                    n["step"] for n in child["nodes"] if n["statusLabel"] == "waiting"
+                ]
+                if (
+                    child["statusLabel"] == "waiting"
+                    and len(gates) == 1
+                    and gates[0]["id"] == "confirm"
+                    and "approval" in gates[0]
+                ):
+                    task, prompt = "confirm", gates[0]["approval"]["prompt"]
+                    approval = True
+                    ticket = sha256(
+                        f"{run}:{child_id}:{child['attemptId']}".encode()
+                    ).hexdigest()
+            elif len(nodes) == 1 and "humanTask" in nodes[0]["step"]:
+                step = nodes[0]["step"]
+                if step["id"] == "outcome" or workflow == "smarttag":
+                    task, prompt = step["id"], step["humanTask"]["prompt"]
+            elif (
+                workflow == "smarttag"
+                and len(nodes) == 1
+                and "approval" in nodes[0]["step"]
+            ):
+                step = nodes[0]["step"]
+                if step["id"] == "confirm":
+                    approval = True
+                    task, prompt = "confirm", step["approval"]["prompt"]
+        if status == "succeeded":
+            output = self.api(path + "/steps/outcome/outputs")
+            values = [
+                o["value"]
+                for o in output["outputs"]
+                if o["name"] == "result" and not o["truncated"]
+            ]
+            if len(values) != 1 or values[0] not in ("solved", "unresolved"):
+                raise APIError("Ergebnis")
+            result = values[0]
+            with self.db:
+                self.db.execute(
+                    "UPDATE incident SET result=? WHERE id=?", (result, key)
+                )
+        return dict(
+            id=key,
+            run=run,
+            revision=self.revision(key),
+            created_at=created,
+            title=TITLES[workflow],
+            workflow=workflow,
+            child_id=child_id,
+            ticket=ticket,
+            checklist_id="M-ST-001",
+            technical=status,
+            approval=approval,
+            task=task,
+            prompt=prompt,
+            result=result.upper() if result else None,
+            status=result.upper() if result else "OPEN",
+        )
+
+    def complete(self, key, task, value, ticket=None):
+        if (task, value) not in (
+            ("confirm", "done"),
+            ("outcome", "solved"),
+            ("outcome", "unresolved"),
+        ):
+            raise ValueError
+        current = self.read(key)
+        if current["task"] != task or current["ticket"] != ticket:
+            return False
+        path = f"dag-runs/{current['workflow']}/{current['run']}"
+        if current["approval"]:
+            run = current["run"]
+            if current["child_id"]:
+                run = current["child_id"]
+                path += f"/sub-dag-runs/{run}"
+            reply = self.api(path + "/steps/confirm/approve", {})
+            if reply.get("dagRunId") != run or reply.get("stepName") != "confirm":
+                raise APIError("Freigabe")
+            return True
+        self.api(
+            f"{path}/human-tasks/{task}/complete",
+            {} if task == "confirm" else {"result": value},
+        )
+        return True
