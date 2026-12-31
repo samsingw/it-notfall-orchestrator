@@ -1,7 +1,7 @@
-name: AP05 test image
+name: AP06 test image
 on:
   push:
-    branches: [build/ap05-960968d]
+    branches: [build/ap06-fcfac4c]
 permissions:
   contents: read
   packages: write
@@ -25,4 +25,4 @@ jobs:
           file: Dockerfile.ap03
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/samsingw/it-notfall-orchestrator:ap05-${{ github.sha }}
+          tags: ghcr.io/samsingw/it-notfall-orchestrator:ap06-${{ github.sha }}

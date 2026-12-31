@@ -1,6 +1,6 @@
 from threading import RLock
 from .dagu import APIError, TITLES
-from . import checklist as guide
+from . import checklist as guide, handover
 from pydantic import BaseModel, ConfigDict, Field
 import os
 from html import escape
@@ -282,10 +282,19 @@ def show_incident(incident_id: str) -> HTMLResponse:
 
         {action}
         {result_actions}
+        <p><a href="/incidents/{escape(incident_id)}/handover">Verlauf und Expertenübergabe</a></p>
 
         <p><a href="/">Zurück</a></p>
         """,
     )
+
+
+@app.get("/incidents/{incident_id}/handover", response_class=HTMLResponse)
+def show_handover(incident_id: str) -> HTMLResponse:
+    with lock:
+        incident = get_incident(incident_id)
+        events = app.state.store.history(incident_id)
+    return page("Expertenübergabe", handover.render(incident, events))
 
 
 @app.get("/checklist.js", include_in_schema=False)
@@ -340,12 +349,13 @@ def save_checkmark(incident_id: str, change: Checkmark):
         incident = get_incident(incident_id)
         if incident["task"] != "confirm" or (incident["ticket"] or "") != change.ticket:
             raise HTTPException(status_code=409, detail="Aufgabe nicht mehr offen")
-        total = guide.count(current_guide(incident))
+        actions = [a for step in current_guide(incident)["steps"] for a in step["actions"]]
+        total = len(actions)
         if change.index >= total:
             raise HTTPException(status_code=422, detail="Ungültiger Prüfpunkt")
         if not app.state.store.save_progress(
             incident_id, incident["revision"], change.ticket, change.version,
-            change.index, change.checked, total,
+            change.index, change.checked, total, actions[change.index],
         ):
             raise HTTPException(status_code=409, detail="Stand geändert. Bitte neu laden.")
     return {"version": change.version + 1}

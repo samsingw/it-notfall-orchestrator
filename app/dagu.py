@@ -42,6 +42,24 @@ class Incidents:
                 version INTEGER NOT NULL, done TEXT NOT NULL, resume INTEGER NOT NULL,
                 PRIMARY KEY (incident, digest, ticket))""")
 
+        self.db.execute("""CREATE TABLE IF NOT EXISTS incident_event (
+            seq INTEGER PRIMARY KEY, incident TEXT NOT NULL, observed TEXT NOT NULL,
+            kind TEXT NOT NULL, detail TEXT NOT NULL, ticket TEXT NOT NULL)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS incident_event_order
+            ON incident_event(incident, seq)""")
+
+    def _record(self, key, kind, detail="", ticket=""):
+        self.db.execute(
+            "INSERT INTO incident_event(incident,observed,kind,detail,ticket) VALUES (?,?,?,?,?)",
+            (key, datetime.now(timezone.utc).isoformat(), kind, detail, ticket),
+        )
+
+    def history(self, key):
+        return self.db.execute(
+            "SELECT observed,kind,detail,ticket FROM incident_event WHERE incident=? ORDER BY seq",
+            (key,),
+        ).fetchall()
+
     def progress(self, key, digest, ticket):
         row = self.db.execute(
             "SELECT version,done,resume FROM checklist_progress WHERE incident=? AND digest=? AND ticket=?",
@@ -49,7 +67,7 @@ class Incidents:
         ).fetchone()
         return (row[0], set(json.loads(row[1])), row[2]) if row else (0, set(), 0)
 
-    def save_progress(self, key, digest, ticket, version, index, checked, total):
+    def save_progress(self, key, digest, ticket, version, index, checked, total, action=None):
         with self.db:
             current, done, _ = self.progress(key, digest, ticket)
             if version != current:
@@ -76,6 +94,11 @@ class Incidents:
                     version,
                 ),
             ).rowcount
+            if changed:
+                label = f"Punkt {index + 1}"
+                if action:
+                    label += " – " + action
+                self._record(key, "checked" if checked else "unchecked", label, ticket)
             return changed == 1
 
     def workflow(self, key):
@@ -112,6 +135,7 @@ class Incidents:
                     "INSERT INTO revision (id,digest,workflow) VALUES (?,?,?)",
                     (key, revision, workflow),
                 )
+                self._record(key, "created")
         if not new:
             if self.workflow(key) != workflow:
                 raise ValueError("Abweichender Ablauf")
@@ -139,9 +163,10 @@ class Incidents:
 
     def mark_started(self, key):
         with self.db:
-            self.db.execute(
+            if self.db.execute(
                 "UPDATE revision SET started=1 WHERE id=? AND started=0", (key,)
-            )
+            ).rowcount:
+                self._record(key, "started")
 
     def revision(self, key):
         row = self.db.execute(
@@ -229,9 +254,11 @@ class Incidents:
                 raise APIError("Ergebnis")
             result = values[0]
             with self.db:
-                self.db.execute(
-                    "UPDATE incident SET result=? WHERE id=?", (result, key)
-                )
+                if self.db.execute(
+                    "UPDATE incident SET result=? WHERE id=? AND result IS NOT ?",
+                    (result, key, result),
+                ).rowcount:
+                    self._record(key, "result", result)
         return dict(
             id=key,
             run=run,
@@ -269,9 +296,11 @@ class Incidents:
             reply = self.api(path + "/steps/confirm/approve", {})
             if reply.get("dagRunId") != run or reply.get("stepName") != "confirm":
                 raise APIError("Freigabe")
-            return True
-        self.api(
-            f"{path}/human-tasks/{task}/complete",
-            {} if task == "confirm" else {"result": value},
-        )
+        else:
+            self.api(
+                f"{path}/human-tasks/{task}/complete",
+                {} if task == "confirm" else {"result": value},
+            )
+        with self.db:
+            self._record(key, task, value, ticket or "")
         return True
