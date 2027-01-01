@@ -10,6 +10,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import parse_qsl
+from starlette.concurrency import run_in_threadpool
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
@@ -238,8 +240,7 @@ def show_incident(incident_id: str) -> HTMLResponse:
             <button type="submit">Gelöst</button>
           </form>
 
-          <form method="post"
-                action="/incidents/{escape(incident_id)}/result/unresolved"
+          <form method="get" action="/incidents/{escape(incident_id)}/result/unresolved"
                 style="display:inline">
             <button type="submit">Nicht gelöst</button>
           </form>
@@ -294,7 +295,13 @@ def show_handover(incident_id: str) -> HTMLResponse:
     with lock:
         incident = get_incident(incident_id)
         events = app.state.store.history(incident_id)
-    return page("Expertenübergabe", handover.render(incident, events))
+        comment = app.state.store.comment(incident_id)
+        done = app.state.store.handover_progress(incident, events)
+    try:
+        data = current_guide(incident)
+    except (APIError, HTTPException, OSError, json.JSONDecodeError):
+        data = None
+    return page("Expertenübergabe", handover.render(incident, events, data, done, comment))
 
 
 @app.get("/checklist.js", include_in_schema=False)
@@ -361,7 +368,7 @@ def save_checkmark(incident_id: str, change: Checkmark):
     return {"version": change.version + 1}
 
 
-def submit(incident_id: str, task: str, value: str, ticket: str | None = None, version: int | None = None) -> RedirectResponse:
+def submit(incident_id: str, task: str, value: str, ticket: str | None = None, version: int | None = None, comment: str = "") -> RedirectResponse:
     with lock:
         if not app.state.store.exists(incident_id):
             raise HTTPException(status_code=404, detail="Incident nicht gefunden")
@@ -375,7 +382,7 @@ def submit(incident_id: str, task: str, value: str, ticket: str | None = None, v
             )
             if stored != (0 if version is None else version):
                 raise HTTPException(status_code=409, detail="Checkliste wurde geändert. Bitte neu öffnen.")
-        if not app.state.store.complete(incident_id, task, value, ticket):
+        if not app.state.store.complete(incident_id, task, value, ticket, comment):
             raise HTTPException(status_code=409, detail="Aufgabe nicht mehr offen")
     return RedirectResponse(url=f"/incidents/{incident_id}", status_code=303)
 
@@ -390,6 +397,48 @@ def mark_solved(incident_id: str) -> RedirectResponse:
     return submit(incident_id, "outcome", "solved")
 
 
+@app.get("/incidents/{incident_id}/result/unresolved", response_class=HTMLResponse)
+def ask_comment(incident_id: str):
+    if get_incident(incident_id)["task"] != "outcome":
+        return RedirectResponse(f"/incidents/{incident_id}", status_code=303)
+    base = "/incidents/" + escape(incident_id)
+    return page("Nicht gelöst", f"""
+    <main>
+      <a href="{base}">Zurück zum Fall</a>
+      <h1>Nicht gelöst</h1>
+      <form method="post" action="{base}/result/unresolved">
+        <label for="comment"><strong>Was hat nicht funktioniert?</strong> (optional)</label>
+        <p id="hint">Wo bist du hängen geblieben? Welche Fehlermeldung wurde angezeigt?
+        Bitte keine Passwörter oder Zugangsdaten eingeben. Maximal 2000 Zeichen.</p>
+        <textarea id="comment" name="comment" rows="6" maxlength="2000"
+          autocomplete="off" aria-describedby="hint"
+          style="width:100%;box-sizing:border-box;font:inherit;padding:.6rem"></textarea>
+        <p>Der Kommentar bleibt beim Fall in der privaten Expertenansicht.
+        Es wird keine Nachricht verschickt.</p>
+        <button type="submit">An Experten übergeben</button>
+      </form>
+    </main>""")
+
+
 @app.post("/incidents/{incident_id}/result/unresolved")
-def mark_unresolved(incident_id: str) -> RedirectResponse:
-    return submit(incident_id, "outcome", "unresolved")
+async def mark_unresolved(incident_id: str, request: Request):
+    # Limit the encoded body before decoding. Older clients send an empty POST.
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 25000:
+            raise HTTPException(413, "Eingabe zu lang")
+        raw.extend(chunk)
+    comment = ""
+    if raw:
+        if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
+            raise HTTPException(415, "Formulardaten erwartet")
+        try:
+            [(name, value)] = parse_qsl(raw.decode("ascii"), keep_blank_values=True,
+                                        strict_parsing=True, errors="strict", max_num_fields=1)
+        except ValueError:
+            raise HTTPException(422, "Ungültige Eingabe") from None
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        if name != "comment" or len(value) > 2000 or "\x00" in value:
+            raise HTTPException(422, "Ungültiger Kommentar oder mehr als 2000 Zeichen")
+        comment = value.strip()
+    return await run_in_threadpool(submit, incident_id, "outcome", "unresolved", comment=comment)

@@ -48,11 +48,38 @@ class Incidents:
         self.db.execute("""CREATE INDEX IF NOT EXISTS incident_event_order
             ON incident_event(incident, seq)""")
 
+        self.db.execute("""CREATE TABLE IF NOT EXISTS incident_comment (
+            event INTEGER PRIMARY KEY REFERENCES incident_event(seq), body TEXT NOT NULL)""")
+
+    def comment(self, key):
+        row = self.db.execute(
+            """SELECT c.body FROM incident_event e LEFT JOIN incident_comment c ON c.event=e.seq
+               WHERE e.incident=? AND e.kind='outcome' ORDER BY e.seq DESC LIMIT 1""", (key,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def handover_progress(self, case, events):
+        key, digest = case["id"], case["revision"]
+        if case["task"] == "confirm":
+            ticket = case["ticket"] or ""
+        else:
+            ticket = next((e[3] for e in reversed(events) if e[1] == "confirm"), None)
+            if ticket is None:
+                # Earlier versions did not record confirmations.
+                rows = self.db.execute(
+                    "SELECT ticket FROM checklist_progress WHERE incident=? AND digest=? LIMIT 2",
+                    (key, digest),
+                ).fetchall()
+                if len(rows) != 1:
+                    return None
+                ticket = rows[0][0]
+        return self.progress(key, digest, ticket)[1]
+
     def _record(self, key, kind, detail="", ticket=""):
-        self.db.execute(
+        return self.db.execute(
             "INSERT INTO incident_event(incident,observed,kind,detail,ticket) VALUES (?,?,?,?,?)",
             (key, datetime.now(timezone.utc).isoformat(), kind, detail, ticket),
-        )
+        ).lastrowid
 
     def history(self, key):
         return self.db.execute(
@@ -277,7 +304,7 @@ class Incidents:
             status=result.upper() if result else "OPEN",
         )
 
-    def complete(self, key, task, value, ticket=None):
+    def complete(self, key, task, value, ticket=None, comment=""):
         if (task, value) not in (
             ("confirm", "done"),
             ("outcome", "solved"),
@@ -302,5 +329,7 @@ class Incidents:
                 {} if task == "confirm" else {"result": value},
             )
         with self.db:
-            self._record(key, task, value, ticket or "")
+            event = self._record(key, task, value, ticket or "")
+            if value == "unresolved" and comment:
+                self.db.execute("INSERT INTO incident_comment VALUES (?,?)", (event, comment))
         return True
